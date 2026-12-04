@@ -4623,10 +4623,13 @@ filter_chains:
     }
 
     #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
-    /// Fake catalog factory keyed by table, URL and quota.
+    /// Fake catalog factory keyed by table, URL, quota and store identity. Like
+    /// the real catalog, its first build binds the store identity and later
+    /// builds must match it.
     struct FakeCatalogFactory {
         builds: Arc<AtomicUsize>,
         retires: Arc<AtomicUsize>,
+        bound_store_id: std::sync::Mutex<Option<String>>,
     }
 
     #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
@@ -4662,8 +4665,20 @@ filter_chains:
             Ok(())
         }
 
-        async fn build(&self, _config: &serde_json::Value) -> Result<ProvisionedBackend, BackendError> {
+        async fn build(&self, config: &serde_json::Value) -> Result<ProvisionedBackend, BackendError> {
             self.builds.fetch_add(1, Ordering::SeqCst);
+            let store_id = config
+                .get("store_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let mut bound = self.bound_store_id.lock().expect("binding lock");
+            if let Some(bound) = bound.as_deref().filter(|bound| *bound != store_id) {
+                return Err(BackendError::Config(format!(
+                    "catalog is bound to store '{bound}', configured '{store_id}'"
+                )));
+            }
+            bound.get_or_insert_with(|| store_id.to_owned());
+            drop(bound);
             Ok(ProvisionedBackend {
                 backend: BackendHandle::file_catalog(Arc::new(NoCatalog)),
                 retire: Arc::new(CountingRetire(Arc::clone(&self.retires))),
@@ -4673,6 +4688,11 @@ filter_chains:
 
     #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
     fn files_config(table: &str) -> Config {
+        files_config_in_bucket(table, "praxis-files")
+    }
+
+    #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
+    fn files_config_in_bucket(table: &str, bucket: &str) -> Config {
         Config::from_yaml(&format!(
             r#"
 listeners:
@@ -4691,7 +4711,7 @@ filter_chains:
         store:
           backend: s3
           cluster: s3
-          bucket: praxis-files
+          bucket: {bucket}
           region: us-east-1
           multipart_lifecycle_configured: true
           credentials:
@@ -4722,6 +4742,7 @@ filter_chains:
             let factories: Vec<Arc<dyn StoreBackendFactory>> = vec![Arc::new(FakeCatalogFactory {
                 builds: Arc::clone(&builds),
                 retires: Arc::clone(&retires),
+                bound_store_id: std::sync::Mutex::new(None),
             })];
             let mut plans = build_listener_store_plans(config).expect("listener store plans");
             validate_and_deduplicate_refs(&mut plans, &factories, None, None).expect("files plans");
@@ -4855,6 +4876,38 @@ filter_chains:
         assert!(!Arc::ptr_eq(&before, &after), "a new table needs a new catalog");
         assert_eq!(harness.builds.load(Ordering::SeqCst), 2);
         wait_for(&harness.retires, 1).await;
+
+        harness.stop().await;
+    }
+
+    #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn changed_bucket_aborts_the_reload_and_the_active_generation_keeps_serving() {
+        let mut harness = Harness::start(&files_config("openai_files"));
+        harness.wait_ready().await;
+        let active = catalog_of(&harness.registries);
+
+        let handle = harness.handle.clone();
+        let replacement = files_config_in_bucket("openai_files", "other-bucket");
+        let error = tokio::task::spawn_blocking(move || handle.prepare(&replacement))
+            .await
+            .expect("prepare task")
+            .err()
+            .expect("a different bucket against the same table must abort the reload");
+
+        assert!(error.contains("bound to store"), "{error}");
+        assert_eq!(
+            harness.builds.load(Ordering::SeqCst),
+            2,
+            "the replacement was attempted"
+        );
+        assert!(
+            Arc::ptr_eq(&active, &catalog_of(&harness.registries)),
+            "the active generation keeps its catalog"
+        );
+        assert!(harness.registries.get("web").expect("registry").is_ready());
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(harness.retires.load(Ordering::SeqCst), 0, "nothing active is retired");
 
         harness.stop().await;
     }
